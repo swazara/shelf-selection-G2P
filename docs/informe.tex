@@ -1,0 +1,657 @@
+
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+\addto\captionsspanish{\renewcommand{\tablename}{Tabla}}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{amsmath, amssymb}
+\geometry{margin=2.5cm}
+
+\setlength{\parskip}{1em}   % Espacio vertical entre párrafos
+
+% --------- Definiciones de portada ----------
+\newcommand{\titulo}[1]{\def\eltitulo{#1}}
+\newcommand{\subtitulo}[1]{\def\elsubtitulo{#1}}
+\newcommand{\materia}[1]{\def\lamateria{#1}}
+\newcommand{\fecha}[1]{\def\lafecha{#1}}
+\newcommand{\integrante}[1]{#1 \\}
+
+% Datos
+\titulo{Trabajo Práctico Final}
+\subtitulo{Diseño de un Módulo de Shelf Selection \\para un Sistema Robótico G2P}
+\materia{Optimización Aplicada a la Distribución Logística}
+\fecha{Segundo Cuatrimestre 2025}
+
+\begin{document}
+	
+	% --------- Carátula ----------
+	\begin{titlepage}
+		\centering
+		{\Large \lamateria \par}
+		\vspace{2cm}
+		{\Huge \bfseries \eltitulo \par}
+		\vspace{0.1cm}
+		{\Huge  \elsubtitulo \par}
+		\vspace{7cm}
+		{\large \bfseries Integrantes: \par}
+		{\large
+			\begin{tabular}{l l l}
+				\integrante{Santiago Wilders Azara}
+                \integrante{Manuel Matías Drescher}
+                \integrante{Jorge Hernan Beron}
+                \integrante{Alina Chocron}
+			\end{tabular}
+			\par
+		}
+		\vfill
+		{\large \lafecha \par}
+	\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Introducción}
+
+Este trabajo aborda el problema de selección de estanterías (\textit{Shelf Selection}, SS) dentro de un sistema robótico \textit{Goods-to-Person} (G2P), donde una flota de robots transporta racks completos hasta estaciones de picking. En este contexto, cada cinco minutos el \textit{Warehouse Execution System} (WES) debe decidir qué órdenes del backlog procesar y en qué rack y cara ubicarlas, contemplando la disponibilidad de stock, las tareas pendientes del ciclo anterior, los vencimientos (SLA) y el costo de movilizar racks.
+
+El objetivo es diseñar y evaluar un módulo SS que reduzca los costos de movimiento de racks y el número de caras utilizadas, maximice la densidad de picking (\textit{picks per face}, PPF) y cumpla con los niveles de servicio. Para ello se formula un modelo de programación lineal entera mixta (PLEM), se analiza la escala real del problema —que hace inviable una resolución exacta completa— y se propone un algoritmo híbrido heurístico--exacto implementado en Python con PuLP/CBC.
+
+El informe se organiza en cinco fases: análisis del problema y formulación del modelo; exploración de datos y discusión de enfoques de solución; propuesta de arquitectura del módulo WES; diseño e implementación del algoritmo SS; y definición de métricas de desempeño. Finalmente se presentan las conclusiones.
+
+\newpage
+
+\section{Fase 1: Análisis del problema y requerimientos}
+En esta sección se presenta el análisis formal del problema de selección de estanterías (Shelf Selection) dentro de un sistema robótico Goods-to-Person (G2P). El objetivo es traducir la descripción operativa del sistema a un modelo matemático bien definido que permita su resolución mediante técnicas de optimización. Para ello, se identifican los conjuntos, parámetros y variables de decisión relevantes, y se formulan la función objetivo y las restricciones que describen el comportamiento y las limitaciones del sistema. Este planteo formal constituye la base conceptual sobre la cual se desarrollarán los algoritmos y heurísticas implementados en las fases posteriores.
+
+\subsection{Conjuntos e índices}
+\begin{itemize}
+	\item $O$: Conjunto de todas las órdenes (IDs).
+	\item $O_v \subseteq O$: Conjunto de órdenes que están próximas a vencerse.
+	\item $R$: Conjunto de racks.
+	\item $F = \{1, 2, 3, 4\}$: Conjunto de caras.
+	\item $I$: Conjunto de todos los items (SKUs).
+	\item $I_{rf} \subseteq I$: Conjunto de items presentes en el rack $r$, cara $f$.
+	\item $P$: Conjunto de tuplas $(o, r, f)$ que representan las tareas pendientes (asignaciones obligatorias).
+\end{itemize}
+
+\subsection{Parámetros}
+\begin{itemize}
+	\item $W_c$: Ponderador de costo por utilizar una cara.
+	\item $W_m$: Ponderador de costo por utilizar un rack.
+	\item $W_{SLA}$: Ponderador de costo (penalización) por orden vencida.
+	\item $C_r$: Costo asociado a utilizar el rack $r$ (5 si $r$ es frío; 3 si $r$ es tibio; los racks tibios son los reutilizados recientemente, hasta un cupo del 20\% del total).
+	\item $Q_o$: Cantidad de unidades requeridas por la orden $o$.
+	\item $SKU_o$: El item (SKU) específico requerido por la orden $o$.
+	\item $Stock_{rfi}$: Cantidad disponible del item $i$ en el rack $r$, cara $f$.
+	\item $N$: Número objetivo de órdenes a procesar en el ciclo (incluye las tareas pendientes).
+\end{itemize}
+
+\subsection{Variables de decisión}
+\begin{itemize}
+	\item $x_{orf} \in \{0, 1\}$: $1$ si la orden $o$ se asigna al rack $r$, cara $f$; $0$ en caso contrario.
+	\item $y_r \in \{0, 1\}$: $1$ si el rack $r$ se utiliza; $0$ en caso contrario.
+	\item $z_{rf} \in \{0, 1\}$: $1$ si la cara $f$ del rack $r$ se utiliza; $0$ en caso contrario.
+	\item $s_o \in \{0, 1\}$: $1$ si la orden $o \in O_v$ (a vencerse) se deja vencer; $0$ en caso contrario.
+\end{itemize}
+
+\subsection{Función objetivo}
+Se busca minimizar el costo total operativo, compuesto por el costo de visitar caras, el costo de utilizar racks y la penalización por órdenes vencidas.
+\[
+\text{Minimizar } Z = W_c \sum_{r \in R} \sum_{f \in F} z_{rf} + W_m \sum_{r \in R} C_r y_r + W_{SLA} \sum_{o \in O_v} s_o
+\]
+
+\subsection{Restricciones}
+Sujeto a:
+
+\begin{enumerate}
+	\item \textbf{Asignación única de órdenes:} Cada orden puede ser asignada como máximo a una ubicación (rack y cara).
+	\[
+	\sum_{r \in R} \sum_{f \in F} x_{orf} \le 1 \quad \forall o \in O
+	\]
+	
+	\item \textbf{Tareas pendientes obligatorias:} Deben cumplirse las tareas pendientes.
+	\[
+	x_{orf} = 1 \quad \forall (o, r, f) \in P
+	\]
+	
+	\item \textbf{Disponibilidad de stock:} La demanda total de un item en una ubicación no puede superar el stock disponible en esa ubicación.
+	\[
+	\sum_{o \in O \text{ t.q. } SKU_o = i} Q_o \cdot x_{orf} \le S_{rfi} \quad \forall r \in R, f \in F, i \in I_{rf}
+	\]
+	
+	\item \textbf{Total de órdenes satisfechas:} De ser posible, deben satisfacerse al menos $N_{\text{eff}} = \max\{N, |P|\}$ órdenes (en la implementación, $O$ corresponde al conjunto de órdenes candidatas validadas).
+	\[
+	\sum_{o \in O} \sum_{r \in R} \sum_{f \in F} x_{orf} \ge \min\{|O|,\ N_{\text{eff}}\}
+	\]
+	La holgura $\ge$ permite sobrecumplir la meta si ello reduce la penalización por SLA y evita forzar una igualdad cuando hay holgura de oferta.
+	
+	\item \textbf{Relación de órdenes vencidas:} Si una orden a vencerse ($o \in O_v$) no es asignada, debe marcarse como vencida ($s_o = 1$).
+	\[
+	s_o \ge 1 - \sum_{r \in R} \sum_{f \in F} x_{orf} \quad \forall o \in O_v
+	\]
+	
+	\item \textbf{Relación Asignación-Cara ($x \to z$):} Una cara $z_{rf}$ se marca como usada si y solo si se le asigna al menos una orden.
+	\[
+	\sum_{o \in O} x_{orf} \le |O| \cdot z_{rf} \quad \forall r \in R, f \in F
+	\]
+	\[
+	z_{rf} \le \sum_{o \in O} x_{orf} \quad \forall r \in R, f \in F
+	\]
+	
+	\item \textbf{Relación Cara-Rack ($z \to y$):} Un rack $y_r$ se marca como usado si y solo si se utiliza al menos una de sus caras.
+	\[
+	\sum_{f \in F} z_{rf} \le 4 \cdot y_r \quad \forall r \in R
+	\]
+	\[
+	y_r \le \sum_{f \in F} z_{rf} \quad \forall r \in R
+	\]
+	
+	\item \textbf{Naturaleza de las variables:}
+	\[
+	x_{orf} \in \{0, 1\} \quad \forall o \in O, r \in R, f \in F
+	\]
+	\[
+	y_r \in \{0, 1\} \quad \forall r \in R
+	\]
+	\[
+	z_{rf} \in \{0, 1\} \quad \forall r \in R, f \in F
+	\]
+	\[
+	s_o \in \{0, 1\} \quad \forall o \in O_v
+	\]
+\end{enumerate}
+
+\newpage
+\section{Fase 2: Exploración de datos y enfoques de solución}
+
+En esta fase se analizan las características estructurales del \texttt{stock} y del \texttt{backlog} con el objetivo de comprender la naturaleza operativa del problema y justificar la elección de los enfoques de modelización y resolución para las fases siguientes. Buscamos explorar los datos provistos, describir la distribución del inventario, identificar patrones temporales de generación y vencimiento de órdenes y evaluar la factibilidad de enfoques exactos frente a heurísticos. Se incluyen tablas,
+figuras y conclusiones que sintetizan hallazgos relevantes para el diseño del módulo \textit{Shelf Selector}.
+
+\subsection{Fuentes de datos y preprocesamiento}
+Se trabajó con los archivos \texttt{stock.json} y \texttt{backlog.json} provistos.
+A partir de ellos se construyeron los siguientes dataframes intermedios en Python:
+\begin{itemize}
+  \item \texttt{face\_stock\_df}: registros individuales de stock por cara.
+  \item \texttt{sku\_summary\_df}: resumen por SKU con métricas de redundancia y cantidad total.
+  \item \texttt{orders\_df}: backlog de órdenes (mono-item) con timestamps de creación y vencimiento.
+\end{itemize}
+Las visualizaciones y tablas incluidas en este informe se derivan de esos dataframes. Los archivos derivados que utiliza la simulación se incluyen en el repositorio como \texttt{data/stock\_plano.csv} y \texttt{data/backlog\_ordenes.csv}.
+
+\subsection{Exploración del stock}
+
+\subsubsection*{Estructura y dimensiones}
+El dataset de inventario contiene 153\,176 registros individuales de stock, distribuidos
+en 8\,311 caras y 2\,087 racks, con un total de 70\,521 SKUs únicos.
+Estos números muestran alta granularidad en el inventario.
+
+En la Tabla~\ref{tab:redundancia} se resumen estadísticas descriptivas relevantes sobre
+la redundancia de ubicación por SKU.
+
+\begin{table}[H]
+\centering
+\caption{Estadísticos de redundancia por SKU}
+\label{tab:redundancia}
+\begin{tabular}{lrrrrrr}
+\toprule
+Métrica & Media & P50 & P75 & P90 & P99 & Máx. \\
+\midrule
+Número de caras por SKU & 1.70 & 1 & 2 & 3 & 10 & 204 \\
+Número de racks por SKU & 1.66 & 1 & 2 & 3 & 9 & 172 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Estos valores indican que la mayoría de los SKUs se encuentran en una o dos caras (mediana = 1), y solo una minoría aparece en ubicaciones múltiples. Por lo tanto, la redundancia espacial del inventario es baja, lo que reduce la flexibilidad para asignar
+órdenes a múltiples ubicaciones pero simplifica la trazabilidad.
+
+\subsubsection*{Distribución de cantidades y concentración}
+El histograma de cantidad total por SKU (Figura ~\ref{fig:hist_cantidad}) muestra una distribución fuertemente asimétrica
+con cola larga: la mayoría de los SKUs tienen pocas unidades mientras que unos pocos concentran
+cantidades muy elevadas.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/hist_cantidad_por_sku.png}
+  \caption{Histograma de cantidad total por SKU.}
+  \label{fig:hist_cantidad}
+\end{figure}
+
+En la Figura~\ref{fig:pareto} se presenta la curva de concentración (Pareto) donde se observa que
+el 10\% superior de los SKUs concentra más del 50\% del stock total. Este hallazgo tiene implicancias
+operativas importantes: optimizar ubicación y priorización de estos SKUs de alta densidad puede
+mejorar notablemente la eficiencia de picking.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/pareto_concentracion.png}
+  \caption{Curva de concentración Pareto (acumulado de stock por SKU).}
+  \label{fig:pareto}
+\end{figure}
+
+La Figura~\ref{fig:top30racks} muestra el \emph{Top 30} de racks por cantidad total almacenada,
+indicando una distribución relativamente equilibrada entre racks (sin una concentración extrema
+en pocas ubicaciones).
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/top30_racks.png}
+  \caption{Top 30 racks por cantidad total.}
+  \label{fig:top30racks}
+\end{figure}
+
+\subsection{Exploración del backlog de órdenes}
+
+El backlog contiene 390\,855 órdenes mono-item. La demanda está concentrada en un
+subconjunto reducido de SKUs: muchos productos muestran baja frecuencia de pedidos mientras
+que unos pocos concentran el volumen de demanda.
+
+\subsubsection*{Distribución de demanda}
+En la Tabla~\ref{tab:top20skus} podemos ver el conteo de órdenes de los 20 SKUs más demandados y su
+disponibilidad de stock. Observamos que estos SKUs registran entre 27 y 35 órdenes cada
+uno y que todos ellos presentan stock insuficiente.
+
+\begin{table}[H]
+\centering
+\caption{Top 20 SKUs por número de órdenes (resumen)}
+\label{tab:top20skus}
+\begin{tabular}{lrr}
+\toprule
+SKU & N.º órdenes & Stock disponible \\
+\midrule
+MUCIXW3NUNW4APC & 35 & 1 \\
+QRMSDTXN6DNHS71 & 31 & 2 \\
+O10GA0OTX27OX7C & 30 & 11 \\
+WJE7L17M1GBTP9R & 30 & 1 \\
+4SPLRV1N9D6668Q & 30 & 1 \\
+KPZABHN1BVBJ27U & 29 & 1 \\
+L3VIT3NTI4XVEAL & 29 & 5 \\
+5X8LNRMF35QTYPU & 29 & 5 \\
+JGY3NEWPV9ID3V6 & 29 & 4 \\
+KTY5RRMRDJR1HXF & 28 & 7 \\
+HFBH62NBDWEVHT9 & 28 & 1 \\
+6WL0I844F96ON8M & 28 & 1 \\
+FMUCGJNMONNZBUO & 28 & 3 \\
+T8L6CH85LSSWGEF & 27 & 1 \\
+KY2LX7Q97GPYWZD & 27 & 9 \\
+9ZB8YC4NBHVNT0M & 27 & 1 \\
+P0Y1A6BXBEA9VMB & 27 & 13 \\
+314S0BGS3EVHHBE & 27 & 3 \\
+PCG9MQDS6IT483S & 27 & 7 \\
+5ACS8UML7CEBLX7 & 27 & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+El gráfico de dispersión ``demanda vs stock'' (Figura~\ref{fig:demand_vs_stock}) muestra que
+la mayoría de SKUs con alta demanda poseen bajo stock, lo que incrementa la probabilidad de
+órdenes insatisfechas o vencidas.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/demanda_vs_stock.png}
+  \caption{Demanda vs Stock por SKU.}
+  \label{fig:demand_vs_stock}
+\end{figure}
+
+\subsubsection*{Temporalidad y vencimientos}
+Las órdenes se generan de manera casi uniforme a lo largo del día (Figura~\ref{fig:orders_by_hour}),
+pero los horarios de vencimiento tienden a concentrarse en franjas de la tarde y noche (19:00--23:00),
+como se observa en la Figura~\ref{fig:deadlines_by_hour}. Esto sugiere que la operación enfrenta picos de urgencia hacia el final del turno, cuando se acumulan múltiples órdenes próximas a vencer.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.9\textwidth]{figures/orders_by_hour.png}
+  \caption{Órdenes por hora de generación.}
+  \label{fig:orders_by_hour}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.9\textwidth]{figures/deadlines_by_hour.png}
+  \caption{Horarios de vencimiento de órdenes.}
+  \label{fig:deadlines_by_hour}
+\end{figure}
+
+El análisis de vencimientos (Figuras ~\ref{fig:backlog_diagnostics} y ~\ref{fig:urgency_hist}) muestra que aproximadamente el 85\% de las órdenes se
+encuentran vencidas respecto al snapshot de análisis (porcentaje \texttt{overdue = 84.83}).
+Esto indica que la política de procesamiento actual no satisface los SLA y que el algoritmo
+debe priorizar agresivamente las órdenes vencidas.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\textwidth]{figures/backlog_diagnostics.png}
+  \caption{Salida de diagnóstico del backlog.}
+  \label{fig:backlog_diagnostics}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/urgency_hist.png}
+  \caption{Histograma de urgencia (minutos hasta vencimiento) respecto al snapshot.}
+  \label{fig:urgency_hist}
+\end{figure}
+
+\subsubsection*{Disponibilidad de stock respecto a órdenes}
+Sólo el 0.63\% de las órdenes del backlog refieren SKUs inexistentes en el stock,
+lo cual confirma la integridad general de los datos y su idoneidad para simulación y modelización.
+Sin embargo, la insuficiente disponibilidad en SKUs críticos genera cuellos de botella operativos que trataremos en las fases siguientes.
+
+\subsection{Tamaño y factibilidad del modelo MIP}
+Para un modelo de asignación tipo $x_{orf}$ (cada orden asignada a exactamente una cara candidata),
+el número total aproximado de variables binarias fue estimado como:
+
+\[
+\text{Total de variables binarias} \;=\; \sum_{o \in O} \text{num\_candidate\_faces}_o
+\]
+
+Con 390\,855 órdenes y un promedio de 1,7 caras candidatas por orden, el total aproximado resultó en
+664\,454 variables binarias. El número estimado de restricciones (órdenes + caras + racks)
+es de 401\,253.
+
+Según criterios prácticos de factibilidad computacional:
+\begin{itemize}
+  \item Menos de 20\,000 variables: factible con solvers abiertos (CBC).
+  \item Entre 20\,000 y 200\,000 variables: factible con límites de tiempo o reducción de candidatos.
+  \item Más de 200\,000 variables: impracticable para resolución exacta a escala real.
+\end{itemize}
+
+Por lo tanto, la escala actual ($\sim660$k variables binarias) excede la capacidad práctica de resolución óptima,
+lo que motiva el uso de heurísticas o metaheurísticas y/o descomposición del problema.
+
+\subsection{Discusión sobre enfoques de solución}
+A partir del análisis anterior, discutimos la factibilidad y conveniencia de distintas familias
+de métodos:
+
+\subsubsection*{Programación entera (MIP)}
+Un enfoque MIP puro permitiría obtener soluciones óptimas bajo un conjunto de restricciones completas,
+pero su escalabilidad es el principal problema: la cantidad de variables binarias estimadas ($\sim660$k)
+hace inviable la solución exacta en tiempos operativos. Incluso solvers comerciales (CPLEX, Gurobi)
+podrían requerir cortes, reducción de dominios o ventanas temporales muy restrictivas para ser útiles.
+
+\subsubsection*{Heurísticas constructivas}
+Son métodos rápidos que generan soluciones factibles mediante reglas (por ejemplo: prioridad por
+urgencia, por densidad de picking, por proximidad física). Dado el tamaño y la necesidad de
+ciclos de 5 minutos, una heurística constructiva es una pieza clave: puede producir asignaciones
+rápidas y razonablemente buenas que luego sean refinadas.
+
+\subsubsection*{Búsqueda local y metaheurísticas}
+Técnicas como \emph{GRASP}, \emph{algoritmos genéticos} o \emph{recocido simulado} aportan
+capacidad de exploración del espacio de soluciones y pueden mejorar soluciones constructivas.
+Asimismo, estrategias híbridas (construcción rápida + búsqueda local) suelen dar un buen
+compromiso entre calidad y tiempo de cómputo.
+
+\subsubsection*{Descomposición y resolución por ventanas}
+Una alternativa práctica es descomponer el problema por ventanas temporales (p. ej. bloques
+de órdenes que vencen en el siguiente intervalo de 5 minutos) o por partición de almacén
+(zonas/racks). Esto reduce el tamaño de cada subproblema y hace viable un MIP a pequeña escala
+o heurísticas más dedicadas.
+
+\subsection{Conclusiones y lineamientos para las fases siguientes}
+Los resultados obtenidos permiten sintetizar las siguientes conclusiones operativas:
+\begin{enumerate}
+  \item Alta concentración de stock y baja redundancia: limita la flexibilidad de reasignación
+        pero focaliza la optimización en un pequeño conjunto de SKUs.
+  \item Desbalance entre demanda y disponibilidad: muchos SKUs muy demandados tienen bajo stock,
+        lo que incrementa órdenes insatisfechas y vencidas.
+  \item Concentración temporal de urgencias: picos de vencimiento entre las 19:00 y 23:00,
+        lo que exige priorización horaria en el algoritmo.
+  \item Inviabilidad de un enfoque MIP exacto a escala completa: la magnitud del problema
+        ($\sim660$k binarias) requiere heurísticas, metaheurísticas y/o descomposición.
+\end{enumerate}
+
+\newpage
+
+\section{Fase 3: Propuesta de arquitectura del módulo WES}
+
+En esta etapa se presenta un diseño tentativo de la arquitectura del módulo \textit{Warehouse Execution System} (WES), con foco en la interacción entre el \textit{Warehouse Management System} (WMS), el algoritmo de optimización \textit{Shelf Selector} (SS), el \textit{Task Manager} (TM) y el \textit{Robot Control System} (RCS). 
+
+El objetivo principal de esta arquitectura es garantizar un flujo continuo de información entre sistemas, permitiendo que el algoritmo de asignación opere sobre datos actualizados y que las decisiones optimizadas se traduzcan en tareas ejecutables en planta.
+
+El proceso se organiza en ciclos discretos de ejecución (\texttt{cycle\_id}), donde el WES recibe información del WMS, genera el input requerido para el algoritmo SS y, posteriormente, convierte las asignaciones resultantes en tareas que el TM y el RCS pueden ejecutar.
+
+El flujo de interacción propuesto entre módulos puede visualizarse en la Figura ~\ref{fig:arquitectura_wes} y la Tabla ~\ref{tab:wes_componentes}.
+
+\begin{table}[H]
+\centering
+\caption{Resumen funcional de los componentes de la arquitectura WES}
+\label{tab:wes_componentes}
+\begin{tabular}{p{3cm} p{11cm}}
+\toprule
+\textbf{Componente} & \textbf{Responsabilidades principales} \\
+\midrule
+\textbf{WMS} &
+Mantiene la información base de inventario y backlog de órdenes. 
+Provee \textit{snapshots} o eventos de actualización periódicos al WES. \\
+\addlinespace
+\textbf{WES} &
+Módulo central de orquestación. 
+Filtra el stock y backlog relevantes al ciclo en curso, marca la urgencia de cada orden y construye el \texttt{input} para el algoritmo \textit{Shelf Selector}. 
+Recibe el \texttt{output} de asignaciones y lo traduce en tareas operativas. \\
+\addlinespace
+\textbf{SS} &
+Módulo de optimización que maximiza la eficiencia de picking, considerando el \textit{Picks Per Face} (PPF), 
+el costo de movimentación de racks y el cumplimiento de los SLA. 
+Recibe como \texttt{input} el conjunto de órdenes y ubicaciones disponibles, y devuelve asignaciones \texttt{(order\_id, rack\_id, face\_id)}. \\
+\addlinespace
+\textbf{TM} &
+Agrupa las asignaciones resultantes en \textit{jobs} por rack o cara, define las estaciones de trabajo asociadas, 
+ordena las tareas por prioridad y las envía al RCS. \\
+\addlinespace
+\textbf{RCS} &
+Ejecuta las tareas planificadas por el TM, controlando la navegación y los movimientos de los robots. 
+Reporta al WES el estado de ejecución y finalización de cada tarea. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/Arquitectura WES.pdf}
+\caption{Flujo general de interacción entre módulos WMS, WES, SS, TM y RCS.}
+\label{fig:arquitectura_wes}
+\end{figure}
+
+\newpage
+\section{Fase 4: Propuesta de un algoritmo para el SS}
+
+En esta etapa se presenta el diseño e implementación del algoritmo desarrollado para el módulo \textit{Shelf Selector} (SS). 
+El objetivo del algoritmo es seleccionar, en cada ciclo de ejecución del \textit{Task Manager}, el conjunto óptimo de órdenes y ubicaciones (racks y caras) a procesar, maximizando la eficiencia de picking y el cumplimiento de los SLA.
+
+\subsection{Descripción general}
+
+El algoritmo fue implementado en \textbf{Python} e integra una combinación de estrategias heurísticas y de optimización entera mixta a través del módulo \texttt{SS\_PLEM.solver}.  
+Su estructura está orientada a cumplir con el límite operativo de \textbf{5 minutos por ciclo} impuesto por el sistema WES, priorizando las órdenes urgentes y reduciendo la complejidad antes de llamar al solver.
+
+El flujo principal del proceso es el siguiente:
+
+\begin{enumerate}
+  \item \textbf{Gestión de vencimientos:} se eliminan del backlog las órdenes con menos de 35 minutos restantes (consideradas vencidas) y se marcan como urgentes las restantes que vencen entre 35 y 40 minutos (es decir, dentro de los próximos 40 minutos).
+  \item \textbf{Validación de tareas pendientes:} se mantienen aquellas tareas cuya orden sigue existiendo y cuyo stock en la ubicación asignada alcanza para cubrir la cantidad requerida.
+  \item \textbf{Validación de stock y conformación del conjunto candidato:} se filtran las órdenes sin stock suficiente o con ubicaciones inválidas.
+  \item \textbf{Heurística de puntuación:} se calcula un puntaje compuesto para cada orden según tres criterios ponderados:
+  \[
+  \text{Score} = 1.0 \cdot \text{urgencia} + 1.2 \cdot \text{costo\_rack} + 1.5 \cdot \text{popularidad}
+  \]
+  donde:
+  \begin{itemize}
+      \item \textbf{Urgencia} = 1 si la orden está próxima a vencer ($o \in O_v$); 0 en caso contrario.
+      \item \textbf{Costo de rack} = $1 / \min_{r \in R_o} C_r$, siendo $R_o$ las ubicaciones posibles del ítem de la orden; prioriza racks de menor costo (tibios, $C_r = 3$).
+      \item \textbf{Popularidad} = promedio de la frecuencia de las ubicaciones posibles del ítem en el conjunto de órdenes candidatas, normalizado por el valor máximo.
+  \end{itemize}
+  \item \textbf{Filtrado de candidatos:} cuando el conjunto candidato supera $1.8\,N_{\text{eff}}$ (con $N_{\text{eff}} = \max\{N, |P|\}$), se conservan las $K = \lfloor 1.8\,N_{\text{eff}} \rfloor$ órdenes de mayor puntaje, garantizando siempre la inclusión de las tareas pendientes obligatorias. Si no se supera ese umbral, pasan todas las candidatas.
+  \item \textbf{Optimización con PLEM:} el subconjunto filtrado se pasa al solver \texttt{PLEM}, que resuelve la asignación óptima de órdenes a ubicaciones, considerando:
+  \begin{itemize}
+    \item minimización de costos de movimiento de racks ($C_r$);
+    \item maximización del PPF (\textit{picks per face});
+    \item penalización por incumplimiento de SLA.
+  \end{itemize}
+  \item \textbf{Actualización del sistema:} se actualiza el stock, se eliminan las órdenes asignadas del backlog y se recalculan los costos relativos de los racks: los racks utilizados pasan a ser tibios ($C_r = 3$) hasta un cupo del 20\% del total de racks, mientras que el resto mantiene costo frío ($C_r = 5$).
+\end{enumerate}
+
+\subsection{Pseudocódigo del algoritmo}
+
+\begin{verbatim}
+Algorithm ShelfSelection
+Input: dict_vencimientos, R, costos_racks, O, N, timestamp_lote, 
+       LIMITE_35_MIN, LIMITE_40_MIN, ubicaciones_por_articulo, 
+       stock_max_por_item, tareas_pend
+
+1.  Eliminar órdenes con < 35 min restantes (vencidas)
+2.  Marcar urgentes las restantes que vencen entre 35 y 40 min
+3.  Validar tareas pendientes según stock disponible
+4.  Construir conjunto de órdenes válidas (stock >= cantidad)
+5.  Ajustar N_eff = max(N, |P|)
+6.  Si |candidatas| > 1.8 * N_eff:
+        score = 1.0*urgencia + 1.2*costo_rack + 1.5*popularidad
+        seleccionar top K = floor(1.8 * N_eff) + pendientes obligatorias
+7.  Llamar al solver PLEM con el subconjunto seleccionado
+8.  Recibir:
+        - asignaciones (order_id, rack_id, face_id)
+        - racks utilizados y métricas del ciclo
+9.  Actualizar stock, backlog y costos de racks (frío = 5, tibio = 3)
+10. Retornar resultados y métricas de desempeño
+\end{verbatim}
+
+\subsection{Justificación del diseño}
+
+El enfoque combina una \textbf{heurística de reducción de complejidad} con una \textbf{optimización exacta en subinstancias pequeñas}.  
+Esto permite mantener la calidad de las soluciones y asegurar la factibilidad temporal del ciclo.  
+Las decisiones principales de diseño son:
+
+\begin{itemize}
+  \item Uso de un \textbf{scoring heurístico} previo para reducir el espacio de búsqueda y priorizar órdenes relevantes.
+  \item Inclusión obligatoria de tareas pendientes para garantizar consistencia inter-ciclo.
+  \item Ejecución del \textbf{solver PLEM} sólo sobre subconjuntos manejables ($K \le 1.8\,N_{\text{eff}}$), lo que mantiene los tiempos de cómputo dentro del límite operativo.
+  \item Reajuste dinámico de los costos de racks (frío = 5, tibio = 3, con cupo del 20\% para reutilización espacial).
+\end{itemize}
+
+\subsection{Análisis de complejidad}
+
+Sea $|O|$ el número total de órdenes en backlog, $|R|$ el número de racks y $|F|$ el número de caras:
+
+\[
+\text{Complejidad total} \approx \mathcal{O}(|O| + K \log K + T_{\text{PLEM}}(K))
+\]
+donde:
+\begin{itemize}
+  \item el preprocesamiento y scoring es lineal en $|O|$;
+  \item el ordenamiento para seleccionar las top-$K$ órdenes requiere $\mathcal{O}(K \log K)$;
+  \item $T_{\text{PLEM}}(K)$ es el tiempo de resolución del solver sobre una subinstancia de tamaño $K$ (con $N \le 2000$, $K = 1.8\,N \le 3600$).
+\end{itemize}
+
+En las pruebas empíricas, la ejecución completa por ciclo mantiene tiempos promedio inferiores a \textbf{70 segundos}, lo que garantiza su factibilidad para los intervalos de 5 minutos requeridos por el \textit{Task Manager}.
+
+\subsection{Conclusión}
+
+El algoritmo \textit{Shelf Selection} propuesto integra criterios de urgencia, costo de rack y popularidad dentro de una arquitectura híbrida heurístico--exacta.  
+Su diseño permite escalar a grandes volúmenes de órdenes manteniendo estabilidad, consistencia inter-ciclo y cumplimiento de los SLA definidos.
+
+\newpage
+\section{Fase 5: Métricas de evaluación de performance}
+
+En esta sección se definen los indicadores de desempeño que permitirán evaluar cuantitativamente el rendimiento del módulo \textit{Shelf Selector} (SS) dentro del sistema \textit{Warehouse Execution System} (WES). 
+Estos indicadores fueron diseñados de acuerdo con los objetivos operativos del problema:
+
+\begin{itemize}
+  \item Maximizar la productividad, medida en cantidad de \textit{picks} por cara (PPF) y la utilización eficiente de racks.
+  \item Minimizar los costos de movimiento.
+  \item Garantizar el cumplimiento del SLA asociado a las órdenes urgentes.
+  \item Asegurar la estabilidad y coherencia operacional del sistema entre ciclos.
+\end{itemize}
+
+Para cada métrica se define su formulación matemática, la justificación de su confección y los valores esperados según la dinámica del almacén.
+
+\subsection{Métricas principales}
+
+\subsubsection*{Picks por cara (PPF)}
+Mide el número promedio de órdenes asignadas por cara de rack utilizada en el ciclo. 
+Es una métrica de densidad de \textit{picking} que refleja la productividad del sistema:
+\[
+\text{PPF} = \frac{N_{\text{órdenes asignadas}}}{N_{\text{caras utilizadas}}}
+\]
+donde \[N_{\text{órdenes asignadas}} = \big| \ \{o \in O: \ \exists \ (r,f) \ / \ x_{orf}=1\} \ \big|\] y \[N_{\text{caras utilizadas}} = \bigg| \ \big\{(r,f) \in R \times F : \ \sum\limits_{o \in O} x_{orf}>0 \big\} \bigg|.\] 
+Un valor alto de PPF indica que el algoritmo logró agrupar eficientemente las órdenes en un número reducido de caras, maximizando la productividad del picking. 
+Se espera que cuando el algoritmo priorice órdenes con SKUs repetidos o concentrados en pocas ubicaciones el PPF se incremente en un 15--30\% respecto a un \textit{baseline} aleatorio, en línea con resultados empíricos (Boysen et al., \textit{OR Spectrum}, 2019).
+
+\subsubsection*{Número de caras utilizadas}
+Refleja el grado de dispersión espacial de las tareas. Minimizar esta cantidad reduce los movimientos de racks, el consumo energético y el tiempo de ciclo.
+\[
+N_{\text{caras utilizadas}} = \left|\{(r,f) \in R\times F : \sum_{o} x_{orf} > 0\}\right|
+\]
+El comportamiento esperado es que se mantenga lo más bajo posible sin sacrificar el cumplimiento de SLA.
+
+\subsubsection*{Número de racks utilizados}
+Cada rack movilizado representa un movimiento físico de la flota robótica. 
+Reducir su cantidad disminuye el tráfico y el tiempo de reposicionamiento:
+\[
+N_{\text{racks utilizados}} = \left|\{r \in R : \sum_{f,o} x_{orf} > 0\}\right|
+\]
+Un buen algoritmo debe priorizar la reutilización de racks tibios, evitando dispersión entre ubicaciones frías.
+
+\subsubsection*{Costo total de movimiento}
+Combina la cantidad de racks utilizados con su tipo (frío o tibio), representando el esfuerzo operativo global:
+\[
+C_{\text{mov}} = \sum_{r \in R} C_r \, y_r
+\]
+donde $C_r = 5$ para racks fríos y $C_r = 3$ para racks tibios (reutilizados recientemente, hasta un 20\% del total), y $y_r = 1$ si el rack es utilizado.  
+Un costo bajo indica concentración de tareas en racks tibios, correlacionando con alta eficiencia. Se espera que conforme aumente PPF, $C_{\text{mov}}$ disminuya o se mantenga estable.
+
+\subsubsection*{Órdenes satisfechas}
+Representa el volumen total de órdenes procesadas por ciclo:
+\[
+N_{\text{órdenes satisfechas}} = \left|\{o \in O : \sum_{r,f} x_{orf} = 1\}\right|
+\]
+El parámetro $N$ fijado en el modelo define la meta, pero en la práctica pueden existir restricciones de stock o conflictos que impidan alcanzarlo. Debe ser igual o cercano a $N$. Diferencias importantes sugieren restricciones de stock o fallas en el algoritmo.
+
+\subsubsection*{Cumplimiento del SLA}
+Indica qué proporción de órdenes urgentes fueron efectivamente asignadas para procesamiento del ciclo actual:
+\[
+SLA\% = 100 \cdot \frac{|\{o \in O_v : \sum_{r,f} x_{orf} = 1\}|}{|O_v|}
+\]
+Es el principal indicador de confiabilidad temporal del sistema. Debe mantenerse por encima del 95--98\%. Caídas sostenidas implican riesgo de incumplimiento de niveles de servicio.
+
+\subsubsection*{Tasa de órdenes no asignables}
+Evalúa el porcentaje de órdenes que no pueden ser satisfechas por falta de stock o de ubicación válida:
+\[
+\text{NoAsig\%} = 100 \cdot \frac{|\{o \in O : \nexists (r,f) \text{ con } SKU_o \in I_{r,f}\}|}{|O|}
+\]
+Debe tender a cero. Valores superiores al 1\% señalan desincronización entre WMS y WES.
+
+\subsubsection*{Reutilización de racks tibios}
+Mide el aprovechamiento de racks ya en posición o recientemente usados:
+\[
+\text{ReutTib\%} = 100 \cdot \frac{|\{r \in \text{Tib} : y_r = 1\}|}{|\text{Tib}|}
+\]
+donde $\text{Tib}$ es el conjunto de racks clasificados como tibios en el ciclo. Una alta reutilización indica buena política de priorización espacial.
+
+\subsubsection*{Estabilidad inter-ciclo}
+Evalúa la coherencia del algoritmo entre ejecuciones consecutivas, mediante el índice de Jaccard:
+\[
+Jaccard(t, t+1) = \frac{|P_t \cap P_{t+1}|}{|P_t \cup P_{t+1}|}
+\]
+donde $P_t$ y $P_{t+1}$ son los conjuntos de órdenes asignadas en ciclos consecutivos.  
+Valores $> 0.6$ reflejan estabilidad operativa adecuada. Un sistema muy inestable genera sobrecarga en el Task Manager y en la planificación robótica.
+
+\subsection{Consideraciones metodológicas}
+
+\begin{itemize}
+  \item Los KPIs se calculan por ciclo de ejecución (cada 5 minutos) y luego se analizan como series temporales para observar tendencias.
+  \item Todos los indicadores se expresan en unidades absolutas o porcentuales.
+  \item Se propone complementar con visualizaciones clave (series, histogramas y mapas de calor) y medir el impacto de ajustes en la arquitectura sobre los KPIs principales.
+\end{itemize}
+
+\newpage
+\section{Conclusiones}
+
+El trabajo permitió formular el problema de \textit{Shelf Selection} como un modelo de programación lineal entera mixta y mostrar que su resolución exacta a escala completa es inviable en el límite operativo de cinco minutos. La exploración de datos evidenció una baja redundancia espacial del inventario, una alta concentración de la demanda en pocos SKUs y una marcada escasez de stock en los ítems más solicitados, lo que vuelve crítico priorizar correctamente las órdenes y las ubicaciones.
+
+La implementación híbrida propuesta combina una heurística de reducción de candidatos con un solver PLEM sobre subinstancias acotadas. En la corrida base de simulación de un día completo (288 ciclos de cinco minutos), el tiempo medio de resolución por ciclo fue de aproximadamente 6 segundos (con un máximo cercano a 80 segundos), dentro del límite operativo, aunque una fracción significativa de los ciclos resultó infactible cuando el stock disponible no alcanzaba para cumplir la meta $N$.
+
+\end{document}
